@@ -7,10 +7,10 @@ function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function streamNatural(controller: ReadableStreamDefaultController, encoder: TextEncoder, text: string) {
+async function streamNatural(controller: ReadableStreamDefaultController, encoder: TextEncoder, text: string, type: "text" | "error" = "text") {
   const chunks = text.split(/(?<=\n)/);
   for (const chunk of chunks) {
-    controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "text", content: chunk })}\n\n`));
+    controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type, content: chunk })}\n\n`));
     await sleep(20);
   }
 }
@@ -145,6 +145,19 @@ export async function POST(request: NextRequest) {
         // Send initial acknowledgment
         sendEvent({ type: "text", content: "" });
 
+        // Honest state when the model isn't configured — no invented answer.
+        if (!process.env.OPENAI_API_KEY) {
+          await streamNatural(controller, encoder,
+            "**No answer was generated.**\n\n" +
+            "Axel's AI engine is not configured on this deployment: OPENAI_API_KEY is missing, so this message could not be answered.\n\n" +
+            "Nothing was written or sent on your behalf.",
+            "error"
+          );
+          sendEvent({ type: "done" });
+          controller.close();
+          return;
+        }
+
         // Call OpenAI
         const response = await getOpenAI().chat.completions.create({
           model: "gpt-4o-mini",
@@ -178,12 +191,15 @@ export async function POST(request: NextRequest) {
         sendEvent({ type: "done" });
       } catch (error: any) {
         console.error("Chat route error:", error);
-        
-        // Send a fallback response if OpenAI fails
-        await streamNatural(controller, encoder, 
-          "I apologize, but I'm having trouble connecting to my AI engine right now. " +
-          "This is likely a temporary issue. Please try again in a moment.\n\n" +
-          "If the problem persists, check that your OpenAI API key is still valid and has available credits."
+
+        // Say plainly that nothing was generated, and name what is missing.
+        const reason = error?.message || "unknown error";
+        await streamNatural(controller, encoder,
+          "**No answer was generated.**\n\n" +
+          "The AI model call failed, so this message was not answered.\n\n" +
+          `Reason: ${reason}\n\n` +
+          "Nothing was written or sent on your behalf.",
+          "error"
         );
         sendEvent({ type: "done" });
       }

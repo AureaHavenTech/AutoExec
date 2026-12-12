@@ -79,17 +79,44 @@ export async function executeTask(
       let searchResults;
       try {
         searchResults = await performWebSearch(command);
-      } catch {
-        // Demo fallback
-        searchResults = {
-          results: [
-            { title: "Sample Result 1", snippet: `Results related to: ${command.substring(0, 60)}...`, url: "https://example.com/1" },
-            { title: "Sample Result 2", snippet: "More relevant data found in search.", url: "https://example.com/2" },
-            { title: "Sample Result 3", snippet: "Additional insights gathered.", url: "https://example.com/3" },
-          ]
+      } catch (searchError: any) {
+        // Web search failed — report that honestly instead of inventing results.
+        updateStep(steps[1].id, "error", undefined, "Web search unavailable");
+        updateStep(steps[2].id, "error", undefined, "Nothing to analyse");
+        updateStep(steps[3].id, "error", undefined, "No report produced");
+
+        taskStore.set(taskId, { status: "error", result: null, createdAt: new Date() });
+
+        return {
+          success: false,
+          taskId,
+          summary:
+            `**Nothing was researched.** The web search failed, so no results were gathered and nothing was written.\n\n` +
+            `Reason: ${searchError?.message || "search unavailable"}.`,
+          steps,
+          error: searchError?.message || "Web search unavailable",
+          data: { reason: "web_search_failed" },
         };
       }
       await sleep(800);
+      if (!searchResults.results || searchResults.results.length === 0) {
+        // Search ran but returned nothing — don't dress that up as a report.
+        updateStep(steps[1].id, "error", undefined, "Search returned no results");
+        updateStep(steps[2].id, "error", undefined, "Nothing to analyse");
+        updateStep(steps[3].id, "error", undefined, "No report produced");
+
+        taskStore.set(taskId, { status: "error", result: null, createdAt: new Date() });
+
+        return {
+          success: false,
+          taskId,
+          summary:
+            `**Nothing was found.** The web search returned no results for this request, so no report was written.`,
+          steps,
+          error: "Web search returned no results",
+          data: { reason: "no_search_results" },
+        };
+      }
       updateStep(steps[1].id, "done", `Found ${searchResults.results.length} results`);
 
       updateStep(steps[2].id, "running");
@@ -554,51 +581,70 @@ export async function executeTask(
           },
         };
       } else {
-        updateStep(steps[1].id, "done", `OnePost AI unavailable: ${result.error}`);
-        updateStep(steps[2].id, "running");
-        await sleep(200);
-        updateStep(steps[2].id, "done", "Fallback to local generation");
-        
-        // Return partial success with guidance
+        // Nothing was generated. Say so plainly instead of reporting success.
+        const notConfigured = /not configured/i.test(result.error || "");
+        const missing = notConfigured ? ["ONEPOST_API_KEY"] : [];
+        updateStep(steps[1].id, "error", undefined,
+          notConfigured ? "No content generated: ONEPOST_API_KEY not configured" : `No content generated: ${result.error || "OnePost AI unreachable"}`);
+        updateStep(steps[2].id, "error", undefined, "Nothing to format");
+
+        const message =
+          `**Nothing was generated.** No AI ran on this request, so there is no content to show.\n\n` +
+          (notConfigured
+            ? `Missing: ONEPOST_API_KEY. Axel calls OnePost AI to write social content, and that connection is not configured on this deployment yet. Once it is set, this same request will return real generated content.`
+            : `Reason: ${result.error || "OnePost AI could not be reached"}. No content was produced.`);
+
+        taskStore.set(taskId, { status: "error", result: null, createdAt: new Date() });
+
         return {
-          success: true,
+          success: false,
           taskId,
-          summary: "Content request received. OnePost AI bridge is being set up — configure ONEPOST_API_KEY to enable cross-app generation.",
+          summary: message,
           steps,
+          error: `Missing credential: ${missing.join(", ")}`,
           data: {
+            missing,
+            reason: "onepost_not_configured",
             onePostAvailable: false,
             error: result.error,
-            setupGuide: "Add ONEPOST_API_KEY to both Vercel projects",
           },
         };
       }
     }
 
     // ============================================================
-    // GENERAL / FALLBACK — smart processing
+    // GENERAL / FALLBACK — no matching action
     // ============================================================
     addStep("Interpreting your request...");
-    addStep("Processing with AI engine...");
-    addStep("Compiling results...");
+    addStep("Checking which action can run this...");
 
     updateStep(steps[0].id, "running");
-    await sleep(400);
-    updateStep(steps[0].id, "done");
+    await sleep(300);
+    updateStep(steps[0].id, "done", "Request understood");
 
     updateStep(steps[1].id, "running");
-    await sleep(1000);
-    updateStep(steps[1].id, "done", "AI processing complete");
+    await sleep(200);
+    updateStep(steps[1].id, "error", undefined, "No connected action matches this request");
 
-    updateStep(steps[2].id, "running");
-    await sleep(500);
-    updateStep(steps[2].id, "done");
+    // Nothing was executed, so report that honestly — no simulated success.
+    const aiMissing = !process.env.OPENAI_API_KEY;
+    const missing = aiMissing ? ["OPENAI_API_KEY"] : [];
+    const message = aiMissing
+      ? `**Nothing was executed.** No AI ran on this request.\n\n` +
+        `Missing: OPENAI_API_KEY. Axel's AI engine is not configured on this deployment, so no answer or content was produced.\n\n` +
+        `Try a request Axel can run without a model, such as "find …" (web research), or set OPENAI_API_KEY to enable AI replies.`
+      : `**Nothing was executed.** This request didn't match an action Axel can perform yet, so no result was produced.\n\n` +
+        `Try something concrete like "find the best suppliers for candles", "create a TikTok post for a gold necklace", or "draft an email to …".`;
+
+    taskStore.set(taskId, { status: "error", result: null, createdAt: new Date() });
 
     return {
-      success: true,
+      success: false,
       taskId,
-      summary: `Processed your request. I analyzed "${command.substring(0, 80)}..." and prepared the results.`,
+      summary: message,
       steps,
-      data: { response: `I understood your request: "${command}". In demo mode, I've simulated the execution. Connect your API keys for real execution.` }
+      error: aiMissing ? "Missing credential: OPENAI_API_KEY" : "No matching action for this request",
+      data: { missing, reason: aiMissing ? "openai_not_configured" : "no_matching_action" },
     };
 
   } catch (error: any) {

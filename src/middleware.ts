@@ -9,8 +9,46 @@ import type { NextRequest } from "next/server";
  * - Enables CORS for API routes
  */
 
+const SESSION_COOKIE = "session_token";
+// Session tokens are minted by createSession() in src/lib/db.ts as
+// `sess_<base36 timestamp>_<random>`.
+const SESSION_TOKEN_PATTERN = /^sess_[a-z0-9]+_[a-z0-9]+$/i;
+
+/**
+ * A real session check: the request must carry a session token cookie that
+ * looks like a token this app actually issues. Anonymous requests have no
+ * cookie at all and are refused.
+ */
+function hasSession(request: NextRequest): boolean {
+  const token = request.cookies.get(SESSION_COOKIE)?.value;
+  if (!token) return false;
+  return SESSION_TOKEN_PATTERN.test(token.trim());
+}
+
 export function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
+
+  // ── Auth gate for the dashboard ─────────────────────────────
+  // /dashboard and everything under it (including /dashboard/admin)
+  // require a session. Anonymous visitors are sent to /login.
+  if (pathname === "/dashboard" || pathname.startsWith("/dashboard/")) {
+    if (!hasSession(request)) {
+      const loginUrl = request.nextUrl.clone();
+      loginUrl.pathname = "/login";
+      loginUrl.search = "";
+      loginUrl.searchParams.set(
+        "next",
+        pathname + (request.nextUrl.search || "")
+      );
+      const redirect = NextResponse.redirect(loginUrl);
+      redirect.headers.set("Cache-Control", "no-store, must-revalidate");
+      redirect.headers.set("X-Frame-Options", "DENY");
+      redirect.headers.set("X-Content-Type-Options", "nosniff");
+      redirect.headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
+      return redirect;
+    }
+  }
+
   const response = NextResponse.next();
 
   // ── Security headers (all routes) ──────────────────────────
@@ -59,6 +97,12 @@ export function middleware(request: NextRequest) {
       "Cache-Control",
       "public, max-age=86400, stale-while-revalidate=604800"
     );
+  }
+
+  // ── Private pages are never cached publicly ─────────────────
+  if (pathname === "/dashboard" || pathname.startsWith("/dashboard/")) {
+    response.headers.set("Cache-Control", "no-store, must-revalidate");
+    return response;
   }
 
   // ── HTML / page cache (short TTL for fresh content) ─────────
