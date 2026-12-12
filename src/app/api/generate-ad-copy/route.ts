@@ -1,8 +1,24 @@
 import { NextRequest } from "next/server";
 import { getOpenAI } from "@/lib/openai-client";
+import { getSession } from "@/lib/db";
+import { checkTaskAllowance, recordTaskUse } from "@/lib/plans";
 
 export async function POST(request: NextRequest) {
   try {
+    // Server-side plan gate.
+    const token = request.cookies.get("session_token")?.value;
+    const session = token ? getSession(token) : undefined;
+    if (!session) {
+      return new Response(JSON.stringify({ error: "Sign in to run tasks. Nothing was generated." }), { status: 401 });
+    }
+    const allowance = checkTaskAllowance(session.userId);
+    if (!allowance.allowed) {
+      return new Response(
+        JSON.stringify({ error: allowance.reason, tier: allowance.tier, tasksUsed: allowance.used }),
+        { status: 403 }
+      );
+    }
+
     const { productName, productDescription, platform, targetAudience, brandVoice } = await request.json();
 
     if (!productName || !productDescription) {
@@ -32,6 +48,7 @@ Brand Voice: ${brandVoice}`;
     });
 
     const content = response.choices[0].message.content;
+    recordTaskUse(session.userId);
     return new Response(content, {
       headers: { "Content-Type": "application/json" },
     });

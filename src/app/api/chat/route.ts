@@ -2,6 +2,8 @@ import { NextRequest } from "next/server";
 import { getOpenAI } from "@/lib/openai-client";
 import { buildStorePoliciesTextBlock } from "@/lib/store-policies";
 import { rateLimit, clientKey } from "@/lib/rate-limit";
+import { getSession } from "@/lib/db";
+import { checkTaskAllowance, recordTaskUse } from "@/lib/plans";
 
 function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -114,6 +116,29 @@ export async function POST(request: NextRequest) {
     });
   }
 
+  // Server-side plan gate: tasks are counted against the account's tier.
+  const sessionToken = request.cookies.get("session_token")?.value;
+  const session = sessionToken ? getSession(sessionToken) : undefined;
+  if (!session) {
+    return new Response(
+      JSON.stringify({ error: "Sign in to run tasks. No task was started." }),
+      { status: 401, headers: { "Content-Type": "application/json" } }
+    );
+  }
+
+  const allowance = checkTaskAllowance(session.userId);
+  if (!allowance.allowed) {
+    return new Response(
+      JSON.stringify({
+        error: allowance.reason,
+        tier: allowance.tier,
+        tasksUsed: allowance.used,
+        tasksLimit: Number.isFinite(allowance.limit) ? allowance.limit : null,
+      }),
+      { status: 403, headers: { "Content-Type": "application/json" } }
+    );
+  }
+
   const encoder = new TextEncoder();
   const stream = new ReadableStream({
     async start(controller) {
@@ -176,6 +201,9 @@ export async function POST(request: NextRequest) {
             sendEvent({ type: "text", content });
           }
         }
+
+        // Count this task against the plan only once the answer exists.
+        recordTaskUse(session.userId);
 
         // Send task result metadata
         sendEvent({

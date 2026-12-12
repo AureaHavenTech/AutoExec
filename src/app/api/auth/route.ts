@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, createSession, getSession } from '@/lib/db';
+import { getDb, createSession, getSession, claimPendingGrants } from '@/lib/db';
 import { rateLimit, clientKey } from '@/lib/rate-limit';
 import bcrypt from 'bcryptjs';
 
@@ -117,6 +117,10 @@ export async function POST(request: Request) {
         user = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
       }
     }
+
+    // Apply a plan that was paid for before this account existed
+    // (Stripe webhook parks it against the buyer's email).
+    claimPendingGrants(user as any);
 
     // Create session
     const session = createSession(user.id);

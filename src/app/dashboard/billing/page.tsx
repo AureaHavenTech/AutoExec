@@ -35,9 +35,12 @@ export default function BillingPage() {
       const data = await res.json();
       if (data.success && data.user.subscription) {
         setActivePlan(data.user.subscription);
+        return data.user.subscription;
       }
+      return null;
     } catch (err) {
       console.error("Failed to fetch billing info:", err);
+      return null;
     } finally {
       setLoading(false);
     }
@@ -49,18 +52,29 @@ export default function BillingPage() {
 
   const handleUpgrade = (tier: string) => {
     const url = STRIPE_LINKS[tier];
-    if (url) {
-      window.open(url, '_blank');
-    }
+    if (!url) return;
+    window.open(url, '_blank');
     setUpgradeLoading(tier);
-    setSuccessMessage(null);
-    // Simulate returning from Stripe checkout
-    setTimeout(() => {
-      setActivePlan({ tier, current_period_end: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString() });
-      setSuccessMessage(`Subscription initiated for ${tier.toUpperCase()} tier! Complete checkout in the Stripe window.`);
-      setUpgradeLoading(null);
-      setTimeout(() => setSuccessMessage(null), 8000);
-    }, 2000);
+    // Nothing has changed yet — the plan is granted by Stripe's webhook,
+    // not by this page. Poll for the real plan instead of assuming success.
+    setSuccessMessage(
+      `Checkout opened in a new tab. Your plan switches automatically once Stripe confirms the payment — nothing has changed yet.`
+    );
+
+    let tries = 0;
+    const timer = setInterval(async () => {
+      tries += 1;
+      const sub = await fetchSession();
+      if (sub && sub.tier === tier) {
+        clearInterval(timer);
+        setUpgradeLoading(null);
+        setSuccessMessage(`Payment confirmed — your plan is now ${tier.toUpperCase()}.`);
+        setTimeout(() => setSuccessMessage(null), 10000);
+      } else if (tries >= 20) {
+        clearInterval(timer);
+        setUpgradeLoading(null);
+      }
+    }, 6000);
   };
 
   const pricingTiers = [
