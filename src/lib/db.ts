@@ -12,6 +12,26 @@ interface Subscription {
   user_id: string;
   tier: string;
   status: string;
+  stripe_customer_id?: string;
+  stripe_subscription_id?: string;
+  current_period_end?: string;
+  updated_at?: string;
+}
+// A paid plan that arrived before the buyer had an account.
+// Applied when they sign up / log in with the same email.
+interface PendingGrant {
+  email: string;
+  tier: string;
+  status: string;
+  stripe_customer_id?: string;
+  stripe_subscription_id?: string;
+  current_period_end?: string;
+  created_at: string;
+}
+interface TaskUsage {
+  user_id: string;
+  period_start: string; // ISO date of the first of the month, UTC
+  count: number;
 }
 interface AdminCode {
   code: string;
@@ -44,6 +64,8 @@ const store = {
   users: [] as User[],
   subscriptions: [] as Subscription[],
   sessions: [] as Session[],
+  pendingGrants: [] as PendingGrant[],
+  taskUsage: [] as TaskUsage[],
   storefront_products: [] as StorefrontProduct[],
   adminCodes: [
     { code: 'AUREA2026', tier: 'unlimited', max_uses: 9999, uses: 0, description: 'Owner registration code - grants admin access', is_gift: 0, is_admin: 1 },
@@ -175,4 +197,189 @@ export function getDb() {
       };
     },
   };
+}
+
+/* ------------------------------------------------------------------ *
+ * Subscription / usage helpers
+ *
+ * These work on the store directly (no SQL string matching) so the
+ * Stripe webhook can write a real plan to a real user record.
+ * ------------------------------------------------------------------ */
+
+function currentPeriodStart(): string {
+  const now = new Date();
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
+}
+
+export function findUserByEmail(email: string): User | undefined {
+  init();
+  const needle = (email || '').trim().toLowerCase();
+  if (!needle) return undefined;
+  return store.users.find(u => (u.email || '').toLowerCase() === needle);
+}
+
+export function findUserById(userId: string): User | undefined {
+  init();
+  return store.users.find(u => u.id === userId);
+}
+
+export function getSubscriptionForUser(userId: string): Subscription | undefined {
+  init();
+  return store.subscriptions.find(s => s.user_id === userId);
+}
+
+export function findSubscriptionByStripeCustomerId(customerId: string): Subscription | undefined {
+  init();
+  if (!customerId) return undefined;
+  return store.subscriptions.find(s => s.stripe_customer_id === customerId);
+}
+
+export function findSubscriptionByStripeSubscriptionId(subscriptionId: string): Subscription | undefined {
+  init();
+  if (!subscriptionId) return undefined;
+  return store.subscriptions.find(s => s.stripe_subscription_id === subscriptionId);
+}
+
+export interface GrantPlanInput {
+  tier: string;
+  status: string;
+  email?: string | null;
+  userId?: string | null;
+  stripeCustomerId?: string | null;
+  stripeSubscriptionId?: string | null;
+  currentPeriodEnd?: string | null;
+}
+
+export interface GrantPlanResult {
+  applied: boolean;
+  pending?: boolean;
+  userId?: string;
+  email?: string;
+  reason?: string;
+}
+
+/**
+ * Grant (or update) a plan for the real customer behind a Stripe event.
+ * Matches by user id, then Stripe customer/subscription id, then email.
+ * If the buyer has no account yet, the grant is parked against their email
+ * and applied the moment they sign up or log in with it.
+ */
+export function grantPlan(input: GrantPlanInput): GrantPlanResult {
+  init();
+
+  const user =
+    (input.userId ? findUserById(input.userId) : undefined) ||
+    (input.stripeCustomerId ? (() => {
+      const sub = findSubscriptionByStripeCustomerId(input.stripeCustomerId!);
+      return sub ? findUserById(sub.user_id) : undefined;
+    })() : undefined) ||
+    (input.stripeSubscriptionId ? (() => {
+      const sub = findSubscriptionByStripeSubscriptionId(input.stripeSubscriptionId!);
+      return sub ? findUserById(sub.user_id) : undefined;
+    })() : undefined) ||
+    (input.email ? findUserByEmail(input.email) : undefined);
+
+  if (!user) {
+    if (!input.email) {
+      return { applied: false, reason: 'No account matches this payment and the event carried no customer email.' };
+    }
+    const email = input.email.trim().toLowerCase();
+    store.pendingGrants = store.pendingGrants.filter(g => g.email !== email);
+    store.pendingGrants.push({
+      email,
+      tier: input.tier,
+      status: input.status,
+      stripe_customer_id: input.stripeCustomerId || undefined,
+      stripe_subscription_id: input.stripeSubscriptionId || undefined,
+      current_period_end: input.currentPeriodEnd || undefined,
+      created_at: new Date().toISOString(),
+    });
+    return { applied: false, pending: true, email, reason: 'No account yet — plan held for this email until sign-up.' };
+  }
+
+  applyToUser(user, input);
+  return { applied: true, userId: user.id, email: user.email };
+}
+
+function applyToUser(user: User, input: GrantPlanInput): Subscription {
+  const now = new Date().toISOString();
+  let sub = getSubscriptionForUser(user.id);
+  if (!sub && input.stripeSubscriptionId) {
+    sub = findSubscriptionByStripeSubscriptionId(input.stripeSubscriptionId);
+    if (sub) sub.user_id = user.id;
+  }
+  if (!sub && input.stripeCustomerId) {
+    sub = findSubscriptionByStripeCustomerId(input.stripeCustomerId);
+    if (sub) sub.user_id = user.id;
+  }
+
+  if (!sub) {
+    sub = {
+      id: 'sub_' + Math.random().toString(36).substring(2, 11),
+      user_id: user.id,
+      tier: input.tier,
+      status: input.status,
+    };
+    store.subscriptions.push(sub);
+  }
+
+  sub.tier = input.tier;
+  sub.status = input.status;
+  if (input.stripeCustomerId) sub.stripe_customer_id = input.stripeCustomerId;
+  if (input.stripeSubscriptionId) sub.stripe_subscription_id = input.stripeSubscriptionId;
+  if (input.currentPeriodEnd) sub.current_period_end = input.currentPeriodEnd;
+  sub.updated_at = now;
+  return sub;
+}
+
+/**
+ * Apply any plan that was paid for before this account existed.
+ * Called on sign-up and login.
+ */
+export function claimPendingGrants(user: User): Subscription | undefined {
+  init();
+  const email = (user.email || '').trim().toLowerCase();
+  if (!email) return undefined;
+  const pending = store.pendingGrants.find(g => g.email === email);
+  if (!pending) return undefined;
+
+  const sub = applyToUser(user, {
+    tier: pending.tier,
+    status: pending.status,
+    stripeCustomerId: pending.stripe_customer_id,
+    stripeSubscriptionId: pending.stripe_subscription_id,
+    currentPeriodEnd: pending.current_period_end,
+  });
+  store.pendingGrants = store.pendingGrants.filter(g => g.email !== email);
+  return sub;
+}
+
+/** Tasks used by this user in the current calendar month (UTC). */
+export function getTaskUsageCount(userId: string): number {
+  init();
+  const period = currentPeriodStart();
+  const row = store.taskUsage.find(u => u.user_id === userId);
+  if (!row) return 0;
+  if (row.period_start !== period) {
+    row.period_start = period;
+    row.count = 0;
+  }
+  return row.count;
+}
+
+/** Count one task against this user's monthly allowance. */
+export function incrementTaskUsage(userId: string): number {
+  init();
+  const period = currentPeriodStart();
+  let row = store.taskUsage.find(u => u.user_id === userId);
+  if (!row) {
+    row = { user_id: userId, period_start: period, count: 0 };
+    store.taskUsage.push(row);
+  }
+  if (row.period_start !== period) {
+    row.period_start = period;
+    row.count = 0;
+  }
+  row.count += 1;
+  return row.count;
 }

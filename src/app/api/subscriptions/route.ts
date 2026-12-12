@@ -1,42 +1,79 @@
-import { NextResponse } from 'next/server';
-import { getDb } from '@/lib/db';
+import { NextRequest, NextResponse } from "next/server";
+import { getSession, getSubscriptionForUser } from "@/lib/db";
+import { TASK_LIMITS, checkTaskAllowance, getEffectivePlan } from "@/lib/plans";
 
-// POST /api/subscriptions - Manage/Upgrade subscription plans (simulation)
-export async function POST(request: Request) {
-  try {
-    const body = await request.json();
-    const { tier } = body; // 'starter', 'pro', 'unlimited'
+export const dynamic = "force-dynamic";
 
-    if (!tier || !['starter', 'pro', 'unlimited'].includes(tier)) {
-      return NextResponse.json({ success: false, error: 'Invalid subscription tier' }, { status: 400 });
-    }
+function sessionUserId(request: NextRequest): string | null {
+  const token = request.cookies.get("session_token")?.value;
+  if (!token) return null;
+  const session = getSession(token);
+  return session?.userId || null;
+}
 
-    const db = getDb();
-    const userId = 'user_demo_id';
-
-    // Simulate database update (Stripe session success simulation)
-    const updateSub = db.prepare(
-      'UPDATE subscriptions SET tier = ?, status = ?, current_period_end = ?, updated_at = ? WHERE user_id = ?'
+// GET /api/subscriptions — the signed-in user's real plan and usage.
+export async function GET(request: NextRequest) {
+  const userId = sessionUserId(request);
+  if (!userId) {
+    return NextResponse.json(
+      { success: false, error: "Sign in to see your plan." },
+      { status: 401 }
     );
-    
-    // Set expiry as 30 days from now
-    const expiry = new Date();
-    expiry.setDate(expiry.getDate() + 30);
-    const now = new Date().toISOString();
-
-    updateSub.run(tier, 'active', expiry.toISOString(), now, userId);
-
-    return NextResponse.json({
-      success: true,
-      message: `Successfully updated plan to ${tier.toUpperCase()}`,
-      subscription: {
-        tier,
-        status: 'active',
-        current_period_end: expiry.toISOString(),
-      }
-    });
-  } catch (error: any) {
-    console.error('Subscription update error:', error);
-    return NextResponse.json({ success: false, error: error.message }, { status: 500 });
   }
+
+  const sub = getSubscriptionForUser(userId);
+  const { tier, status } = getEffectivePlan(userId);
+  const allowance = checkTaskAllowance(userId);
+  const limit = TASK_LIMITS[tier];
+
+  return NextResponse.json({
+    success: true,
+    subscription: {
+      tier,
+      status,
+      current_period_end: sub?.current_period_end || null,
+      stripe_customer_id: sub?.stripe_customer_id || null,
+      stripe_subscription_id: sub?.stripe_subscription_id || null,
+    },
+    usage: {
+      tasks_used: allowance.used,
+      tasks_limit: Number.isFinite(limit) ? limit : null,
+      tasks_remaining: Number.isFinite(limit) ? allowance.remaining : null,
+    },
+  });
+}
+
+// POST /api/subscriptions — deliberately does NOT change a plan.
+// Plans are granted only by Stripe after a completed payment
+// (see /api/webhook/stripe). Anything else would be a fake upgrade.
+export async function POST(request: NextRequest) {
+  const userId = sessionUserId(request);
+  if (!userId) {
+    return NextResponse.json(
+      { success: false, error: "Sign in to manage your plan." },
+      { status: 401 }
+    );
+  }
+
+  let body: any = {};
+  try {
+    body = await request.json();
+  } catch {
+    body = {};
+  }
+
+  const requestedTier = typeof body?.tier === "string" ? body.tier : "unknown";
+
+  return NextResponse.json(
+    {
+      success: false,
+      changed: false,
+      requestedTier,
+      error:
+        "Plans are activated only by Stripe after a completed payment. Nothing was changed on this account.",
+      nextStep:
+        "Finish checkout from the Billing page. Your plan updates automatically once Stripe confirms the payment.",
+    },
+    { status: 409 }
+  );
 }
