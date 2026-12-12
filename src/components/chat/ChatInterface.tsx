@@ -204,9 +204,6 @@ export function ChatInterface() {
 
                 // Step update event
                 if (parsed.id && parsed.label && parsed.status) {
-                  const icon = parsed.status === "done" ? "✅" : parsed.status === "error" ? "❌" : "⏳";
-                  const stepText = `${icon} ${parsed.label}`;
-
                   if (parsed.status === "done" && !completedSteps.includes(parsed.id)) {
                     completedSteps.push(parsed.id);
                   }
@@ -219,7 +216,7 @@ export function ChatInterface() {
                       m.id === assistantMsg.id
                         ? {
                             ...m,
-                            content: `⏳ **Executing your request...**\n\n\`${progressBar}\` ${Math.round((progress / 5) * 100)}%\n\n_${parsed.label}_\n\n${completedSteps.length > 0 ? `**Completed:**\n${completedSteps.map((s) => `✅ Step ${s.replace("step_", "")}`).join("\n")}` : ""}`,
+                            content: `⏳ **Working on your request...**\n\n\`${progressBar}\` ${Math.round((progress / 5) * 100)}%\n\n_${parsed.label}_\n\n${completedSteps.length > 0 ? `**Steps so far:**\n${completedSteps.map((s) => `· Step ${s.replace("step_", "")}`).join("\n")}` : ""}`,
                           }
                         : m
                     )
@@ -239,6 +236,34 @@ export function ChatInterface() {
 
         // Format final result
         if (resultData) {
+          const succeeded = resultData.success === true;
+
+          if (!succeeded) {
+            // Nothing ran. Say that plainly — no "Task Complete", no green checks.
+            const missing: string[] = resultData.data?.missing || [];
+            let notDone = `**Not completed — nothing was generated.**\n\n${resultData.summary || resultData.error || "No result was produced."}\n`;
+
+            if (missing.length > 0) {
+              notDone += `\n**Missing:** ${missing.join(", ")}\n`;
+            }
+
+            const stepLines = (resultData.steps || [])
+              .map((s: any) => (s.error ? `· ${s.label} — ${s.error}` : `· ${s.label}`))
+              .join("\n");
+            if (stepLines) {
+              notDone += `\n**What happened:**\n${stepLines}\n`;
+            }
+
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantMsg.id
+                  ? { ...m, content: notDone, status: "error", metadata: resultData }
+                  : m
+              )
+            );
+            return;
+          }
+
           const stepSummary = resultData.steps
             ?.map((s: any) =>
               s.status === "done" ? `✅ **${s.label}**` :
@@ -302,7 +327,12 @@ export function ChatInterface() {
           setMessages((prev) =>
             prev.map((m) =>
               m.id === assistantMsg.id
-                ? { ...m, content: "✅ Task completed. Results are ready.", status: "done" }
+                ? {
+                    ...m,
+                    content:
+                      "**No result was returned.** The request finished without producing anything, so there is nothing to show.",
+                    status: "error",
+                  }
                 : m
             )
           );
@@ -385,7 +415,7 @@ export function ChatInterface() {
                     setMessages((prev) =>
                       prev.map((m) =>
                         m.id === assistantMsg.id
-                          ? { ...m, content: chunk.content, status: "error" }
+                          ? { ...m, content: m.content + chunk.content, status: "error" }
                           : m
                       )
                     );
